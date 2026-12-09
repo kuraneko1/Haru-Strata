@@ -6,6 +6,8 @@
 
 If you prefer applying the patch manually instead of running `./scripts/apply_and_build.sh`:
 
+Use a CUDA toolkit newer than 12.0 (CUDA 12.0 fails on upstream `iq_kernels.cu`); if a distro `/usr/bin/nvcc` shadows `/usr/local/cuda`, set `CUDACXX=/usr/local/cuda/bin/nvcc`.
+
 ```bash
 git clone --no-checkout https://github.com/Niko1221/Strata.git Strata
 git -C Strata checkout c6f6427d9de9016fd92d13e29740f65625261df7
@@ -55,7 +57,7 @@ Haru-122B-A10B-Preview-GGUF/
 
 ```bash
 git clone --branch v0.2.0 https://github.com/higurashi-ai/Haru.git ./Haru
-pip install aiohttp numpy sphn soundfile scipy
+pip install aiohttp numpy sphn soundfile scipy aiortc av
 
 python3 scripts/run_haru_webui.py \
   --model-dir ./Haru-122B-A10B-Preview-GGUF \
@@ -79,3 +81,5 @@ python3 scripts/run_haru_webui.py \
 | `--lm-head-int8` | off | Per-row INT8 `lm_head` with exact FP32 stream token rows (saves ~0.7 GiB VRAM) |
 | `STRATA_HARU_GPU_LAYERS=N` | auto | Override number of MoE layers placed on the primary GPU |
 | `HARU_NO_PROMPT_CACHE=1` | `0` | Disable prompt KV/GDN snapshot caching |
+| `STRATA_HARU_MAIN_STREAM_PF=0/1` | auto | Single-GPU streaming prefill of host MoE layers (auto: `T >= 256` with RAM-arena experts; `1` forces on, `0` off) |
+| `STRATA_HOST_MMAP=0/1` | auto | Host experts via direct-mmap GGUF instead of a RAM arena (auto when RAM headroom < 12 GiB; with 64 GB RAM a 32 GB card stays on the faster arena, a 24 GB card uses direct-mmap) |

@@ -2243,10 +2243,10 @@ index 000000000..65d1fc7c3
 +}  // namespace strata::haru
 diff --git a/engine/include/strata/haru/haru_engine.hpp b/engine/include/strata/haru/haru_engine.hpp
 new file mode 100644
-index 000000000..238634708
+index 000000000..b39b4c9f2
 --- /dev/null
 +++ b/engine/include/strata/haru/haru_engine.hpp
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,152 @@
 +// include/strata/haru/haru_engine.hpp - Full standalone PyTorch-zero Haru full-duplex C++/CUDA engine.
 +#pragma once
 +
@@ -2389,7 +2389,8 @@ index 000000000..238634708
 +        std::vector<uint16_t> hidden_f16;
 +    };
 +    struct VoiceLatentCacheEntry {
-+        uint64_t audio_hash = 0;
++        uint64_t audio_hash = 0;   // two independent 64-bit digests over every reference sample
++        uint64_t audio_hash2 = 0;
 +        int ref_samples = 0;
 +        std::vector<float> ref_means;
 +    };
@@ -5698,10 +5699,10 @@ index 000000000..a7a6bd3c3
 +}
 diff --git a/engine/src/haru/haru_engine.cpp b/engine/src/haru/haru_engine.cpp
 new file mode 100644
-index 000000000..de674e1d1
+index 000000000..f573c0f36
 --- /dev/null
 +++ b/engine/src/haru/haru_engine.cpp
-@@ -0,0 +1,867 @@
+@@ -0,0 +1,882 @@
 +// src/haru/haru_engine.cpp - Full standalone PyTorch-zero Haru full-duplex C++/CUDA engine.
 +#include "strata/haru/haru_engine.hpp"
 +
@@ -5767,14 +5768,30 @@ index 000000000..de674e1d1
 +constexpr double kMaxReferenceSeconds = 180.0;
 +constexpr size_t kMaxPromptSnapshots = 4;
 +
++inline uint64_t mix64(uint64_t x) {
++    x += 0x9e3779b97f4a7c15ULL;
++    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++    return x ^ (x >> 31);
++}
++
++/// Two independent 64-bit digests over EVERY reference sample (bit patterns), for the voice latent cache.
++/// (Sampling only ~1024 points let two same-length clips that differ between the sampled points share cached latents.)
++void ref_audio_digest(const float* audio, int n, uint64_t& d1, uint64_t& d2) {
++    d1 = 1469598103934665603ULL ^ static_cast<uint64_t>(n);
++    d2 = mix64(0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(n));
++    for (int i = 0; i < n; ++i) {
++        uint32_t bits = 0;
++        std::memcpy(&bits, audio + i, sizeof(bits));
++        d1 = (d1 ^ bits) * 1099511628211ULL;
++        d2 = mix64(d2 ^ (static_cast<uint64_t>(bits) | (static_cast<uint64_t>(static_cast<uint32_t>(i)) << 32)));
++    }
++}
++
++/// The reference latents baked into a prompt snapshot are `means + noise(seed)`, so with a reference clip and an
++/// explicit seed the seed is part of the key: a different seed must not restore another seed's prefill state.
 +std::string make_prompt_cache_key(const std::vector<int>& prompt_token_ids, const float* ref_audio, int ref_samples,
-+                                  bool speak_first) {
-+    auto mix64 = [](uint64_t x) {
-+        x += 0x9e3779b97f4a7c15ULL;
-+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-+        return x ^ (x >> 31);
-+    };
++                                  bool speak_first, bool has_seed, uint64_t seed) {
 +    uint64_t h1 = 14695981039346656037ULL;
 +    uint64_t h2 = 0x243f6a8885a308d3ULL;
 +    auto feed_bytes = [&](const void* data, size_t len) {
@@ -5793,10 +5810,12 @@ index 000000000..de674e1d1
 +    feed_bytes(&n_ref, sizeof(n_ref));
 +    if (ref_audio && ref_samples > 0) feed_bytes(ref_audio, static_cast<size_t>(ref_samples) * sizeof(float));
 +    feed_bytes(&sf, sizeof(sf));
-+    char buf[96];
-+    std::snprintf(buf, sizeof(buf), "p%llu_r%llu_s%u_%016llx%016llx",
++    const bool seeded = has_seed && ref_audio && ref_samples > 0;
++    if (seeded) feed_bytes(&seed, sizeof(seed));
++    char buf[128];
++    std::snprintf(buf, sizeof(buf), "p%llu_r%llu_s%u%s_%016llx%016llx",
 +                  static_cast<unsigned long long>(n_tok), static_cast<unsigned long long>(n_ref),
-+                  static_cast<unsigned int>(sf), static_cast<unsigned long long>(h1),
++                  static_cast<unsigned int>(sf), seeded ? "_k" : "", static_cast<unsigned long long>(h1),
 +                  static_cast<unsigned long long>(h2));
 +    return std::string(buf);
 +}
@@ -6077,7 +6096,8 @@ index 000000000..de674e1d1
 +    const int D = cfg_.latent_dim;
 +    const int H = cfg_.hidden_size();
 +    const int F = cfg_.frame_samples;
-+    const std::string cache_key = make_prompt_cache_key(prompt_token_ids, ref_audio, ref_samples, speak_first);
++    const std::string cache_key =
++        make_prompt_cache_key(prompt_token_ids, ref_audio, ref_samples, speak_first, has_seed, seed);
 +
 +    for (auto it = prompt_hidden_cache_.begin(); it != prompt_hidden_cache_.end(); ++it) {
 +        if (it->key == cache_key && it->hidden_f16.size() == static_cast<size_t>(H)) {
@@ -6126,16 +6146,11 @@ index 000000000..de674e1d1
 +    // so changing the character card while keeping the same voice skips VibeVoiceCodec re-encoding (0 ms).
 +    std::vector<float> ref_means;
 +    if (ref_audio && ref_samples > 0) {
-+        uint64_t vhash = 1469598103934665603ULL ^ static_cast<uint64_t>(ref_samples);
-+        const int step_s = std::max(1, ref_samples / 1024);
-+        for (int i = 0; i < ref_samples; i += step_s) {
-+            uint32_t bits = 0;
-+            std::memcpy(&bits, ref_audio + i, sizeof(bits));
-+            vhash = (vhash ^ bits) * 1099511628211ULL;
-+        }
++        uint64_t vhash = 0, vhash2 = 0;
++        ref_audio_digest(ref_audio, ref_samples, vhash, vhash2);
 +        bool voice_hit = false;
 +        for (auto it = voice_latent_cache_.begin(); it != voice_latent_cache_.end(); ++it) {
-+            if (it->audio_hash == vhash && it->ref_samples == ref_samples) {
++            if (it->audio_hash == vhash && it->audio_hash2 == vhash2 && it->ref_samples == ref_samples) {
 +                ref_means = it->ref_means;
 +                if (it != voice_latent_cache_.begin()) {
 +                    VoiceLatentCacheEntry tmp = std::move(*it);
@@ -6151,6 +6166,7 @@ index 000000000..de674e1d1
 +            if (!codec_.reset_encoder_state(stream_, err)) return false;
 +            VoiceLatentCacheEntry ve;
 +            ve.audio_hash = vhash;
++            ve.audio_hash2 = vhash2;
 +            ve.ref_samples = ref_samples;
 +            ve.ref_means = ref_means;
 +            while (voice_latent_cache_.size() >= 8) voice_latent_cache_.pop_back();
@@ -6921,10 +6937,10 @@ index 000000000..7c0684e2b
 +}
 diff --git a/engine/src/haru/json_min.hpp b/engine/src/haru/json_min.hpp
 new file mode 100644
-index 000000000..9e97b13c8
+index 000000000..e6f4b4526
 --- /dev/null
 +++ b/engine/src/haru/json_min.hpp
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,291 @@
 +// src/haru/json_min.hpp - Minimal zero-dependency JSON DOM parser for config.json and safetensors headers.
 +#pragma once
 +
@@ -7031,6 +7047,26 @@ index 000000000..9e97b13c8
 +        return false;
 +    }
 +
++    bool parse_hex4(unsigned& cp, std::string& err) {
++        if (pos_ + 4 > s_.size()) {
++            err = "short unicode escape";
++            return false;
++        }
++        cp = 0;
++        for (int i = 0; i < 4; ++i) {
++            const char h = s_[pos_++];
++            cp <<= 4;
++            if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
++            else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(h - 'a' + 10);
++            else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(h - 'A' + 10);
++            else {
++                err = "bad hex in \\u escape";
++                return false;
++            }
++        }
++        return true;
++    }
++
 +    bool parse_string(std::string& out, std::string& err) {
 +        if (pos_ >= s_.size() || s_[pos_] != '"') {
 +            err = "expected '\"'";
@@ -7057,28 +7093,30 @@ index 000000000..9e97b13c8
 +                    case 'r': out.push_back('\r'); break;
 +                    case 't': out.push_back('\t'); break;
 +                    case 'u': {
-+                        if (pos_ + 4 > s_.size()) {
-+                            err = "short unicode escape";
-+                            return false;
-+                        }
 +                        unsigned cp = 0;
-+                        for (int i = 0; i < 4; ++i) {
-+                            char h = s_[pos_++];
-+                            cp <<= 4;
-+                            if (h >= '0' && h <= '9') cp |= (h - '0');
-+                            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
-+                            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
-+                            else {
-+                                err = "bad hex in \\u escape";
-+                                return false;
-+                            }
++                        if (!parse_hex4(cp, err)) return false;
++                        // UTF-16 surrogate pair (e.g. an emoji): 😀 -> one 4-byte UTF-8 code point.
++                        if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 6 <= s_.size() && s_[pos_] == '\\' &&
++                            s_[pos_ + 1] == 'u') {
++                            const size_t save = pos_;
++                            pos_ += 2;
++                            unsigned lo = 0;
++                            if (!parse_hex4(lo, err)) return false;
++                            if (lo >= 0xDC00 && lo <= 0xDFFF) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
++                            else pos_ = save;   // not a low surrogate: re-read it as its own escape
 +                        }
++                        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;   // lone surrogate: not encodable in UTF-8
 +                        if (cp < 0x80) out.push_back(static_cast<char>(cp));
 +                        else if (cp < 0x800) {
 +                            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
 +                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-+                        } else {
++                        } else if (cp < 0x10000) {
 +                            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
++                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
++                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++                        } else {
++                            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
++                            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
 +                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
 +                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
 +                        }
@@ -8850,10 +8888,10 @@ index 000000000..73f422f7a
 +}  // namespace strata::haru
 diff --git a/engine/src/haru/ws_server.cpp b/engine/src/haru/ws_server.cpp
 new file mode 100644
-index 000000000..8bacabd7d
+index 000000000..81ace5119
 --- /dev/null
 +++ b/engine/src/haru/ws_server.cpp
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,471 @@
 +// src/haru/ws_server.cpp - Zero-dependency POSIX HTTP + RFC 6455 WebSocket server for strata-haru.
 +#include "strata/haru/ws_server.hpp"
 +
@@ -9160,6 +9198,15 @@ index 000000000..8bacabd7d
 +            }
 +            return {};
 +        };
++        // Issue #43: a browser Origin must match Host. Guards the WebSocket (CSWSH) and the reference upload, which a
++        // cross-site page could otherwise POST as a CORS "simple request" (text/plain, no preflight) to swap the voice.
++        auto origin_allowed = [&]() -> bool {
++            const std::string origin = find_hdr("Origin");
++            const std::string host_hdr = find_hdr("Host");
++            if (origin.empty()) return true;   // non-browser clients
++            if (host_hdr.empty()) return false;
++            return origin == "http://" + host_hdr || origin == "https://" + host_hdr;
++        };
 +
 +        if (method == "GET" && path == "/") {
 +            send_http(cfd, 200, "OK", "text/html; charset=utf-8", kWebUiHtml);
@@ -9177,6 +9224,11 @@ index 000000000..8bacabd7d
 +            continue;
 +        }
 +        if (method == "POST" && path == "/api/reference") {
++            if (!origin_allowed()) {
++                send_http(cfd, 403, "Forbidden", "text/plain", "forbidden origin");
++                ::close(cfd);
++                continue;
++            }
 +            size_t content_len = std::strtoull(find_hdr("Content-Length").c_str(), nullptr, 10);
 +            if (content_len > 32 * 1024 * 1024) {
 +                send_http(cfd, 413, "Payload Too Large", "text/plain", "reference too large");
@@ -9203,17 +9255,10 @@ index 000000000..8bacabd7d
 +            continue;
 +        }
 +        if (method == "GET" && path == "/api/chat") {
-+            // Issue #43: validate Origin header against Host to mitigate Cross-Site WebSocket Hijacking (CSWSH).
-+            std::string origin = find_hdr("Origin");
-+            std::string host_hdr = find_hdr("Host");
-+            if (!origin.empty() && !host_hdr.empty()) {
-+                const std::string allowed_http = "http://" + host_hdr;
-+                const std::string allowed_https = "https://" + host_hdr;
-+                if (origin != allowed_http && origin != allowed_https) {
-+                    send_http(cfd, 403, "Forbidden", "text/plain", "forbidden origin");
-+                    ::close(cfd);
-+                    continue;
-+                }
++            if (!origin_allowed()) {
++                send_http(cfd, 403, "Forbidden", "text/plain", "forbidden origin");
++                ::close(cfd);
++                continue;
 +            }
 +            std::string ws_key = find_hdr("Sec-WebSocket-Key");
 +            if (ws_key.empty()) {
@@ -11463,7 +11508,7 @@ index 000000000..5237046d4
 +
 +}  // namespace strata::qwen35::hot_cache
 diff --git a/engine/src/qwen35/q36_engine.cu b/engine/src/qwen35/q36_engine.cu
-index 2318ee27c..adcf26212 100644
+index 2318ee27c..433bc6162 100644
 --- a/engine/src/qwen35/q36_engine.cu
 +++ b/engine/src/qwen35/q36_engine.cu
 @@ -20,6 +20,7 @@
@@ -12653,7 +12698,7 @@ index 2318ee27c..adcf26212 100644
      }
      /// y [T][n_out] = W [n_out][n_in] (f32) x [T][n_in]: a decode batch on the warp-per-row kernel, a prompt chunk on
      /// cuBLAS's FP32 GEMM (the router and the GDN alpha / beta stay in FP32, as llama.cpp keeps them).
-@@ -1690,101 +2328,659 @@ struct Engine {
+@@ -1690,101 +2328,680 @@ struct Engine {
          if (T > kGemmT) k_to_f16<<<grid1((int64_t) n * T), kThreads, 0, st>>>(xin, x16, (int64_t) n * T);
          else quant(xin, n, T, q);
      }
@@ -13167,8 +13212,8 @@ index 2318ee27c..adcf26212 100644
 +    }
 +
 +    /// Ensure double-buffered 16-expert GPU streaming buffers on dev_main for single-GPU host-layer prefill.
-+    /// Auto-enabled only when host experts are pinned in RAM (avoiding direct-mmap SSD thrashing); can be forced via
-+    /// STRATA_HARU_MAIN_STREAM_PF=1 or disabled via =0.
++    /// Auto-enabled only when the layer's host experts are resident in the RAM arena (L.hblobs, avoiding direct-mmap
++    /// SSD thrashing); can be forced via STRATA_HARU_MAIN_STREAM_PF=1 or disabled via =0.
 +    bool ensure_main_stream_pf(const Layer& L, int T) {
 +        const char* env_v = std::getenv("STRATA_HARU_MAIN_STREAM_PF");
 +        const bool forced_on = (env_v && *env_v && std::atoi(env_v) > 0);
@@ -13178,9 +13223,12 @@ index 2318ee27c..adcf26212 100644
 +            return false;
 +        }
 +        if (!forced_on) {
-+            // Streaming all 256 experts/layer only wins when weights are pinned in RAM and prefill is large (T >= 256).
-+            // Under direct-mmap (e.g. 64 GiB RAM) or short prefills, sparse CPU prefill is dramatically faster.
-+            if (!host_blobs_pinned || L.hblobs == nullptr || T < 256) return false;
++            // Streaming all 256 experts/layer only wins when the weights are in RAM and the prefill is large (T >= 256).
++            // Under direct-mmap (L.hblobs == nullptr, e.g. 64 GiB RAM with a 24 GB card) or short prefills, sparse CPU
++            // prefill is faster (measured: forcing it under direct-mmap made a 417-token prefill ~2.7x slower).
++            // (Not gated on host_blobs_pinned: the arena is pageable HostHugeBuffer memory and nothing ever sets that
++            // flag, so gating on it disabled this path entirely; the pinned staging below handles pageable sources.)
++            if (L.hblobs == nullptr || T < 256) return false;
 +        }
 +        if (main_stream_pf_state != 0) return main_stream_pf_state == 1 && L.stride <= m_stream_buf_stride;
 +        if (!st || !xq || !moe_out || !eparts || !ewts || !escr) {
@@ -13203,7 +13251,12 @@ index 2318ee27c..adcf26212 100644
 +            main_stream_pf_state = -1;
 +            return false;
 +        }
-+        const bool need_host_pin = (!host_blobs_pinned || L.hblobs == nullptr);
++        // Staging is needed by ANY host-only layer that cannot DMA straight from pinned memory, not just this first one
++        // (a later direct-mmap layer under =1 would otherwise memcpy into a null staging buffer).
++        bool need_host_pin = !host_blobs_pinned;
++        for (const Layer& ly : m->layers) {
++            if (ly.n_slots == 0 && ly.hblobs == nullptr) need_host_pin = true;
++        }
 +        bool ok = (cudaStreamCreateWithFlags(&m_h2d_st, cudaStreamNonBlocking) == cudaSuccess) &&
 +                  (cudaMalloc(&m_stream_buf[0], buf_bytes) == cudaSuccess) &&
 +                  (cudaMalloc(&m_stream_buf[1], buf_bytes) == cudaSuccess) &&
@@ -13236,7 +13289,7 @@ index 2318ee27c..adcf26212 100644
 +        return main_stream_pf_state == 1 && L.stride <= m_stream_buf_stride;
 +    }
 +
-+    /// Run host-only layer prefill (T >= 32) on dev_main via double-buffered 32-expert H2D streaming + GPU grouped MoE.
++    /// Run host-only layer prefill on dev_main via double-buffered 16-expert H2D streaming + GPU grouped MoE.
 +    void experts_main_stream_run(const Layer& L, int T) {
 +        const int N = (int) m->g.n_embd, Kp = (int) m->top_k, ne = (int) m->g.n_expert;
 +        const int64_t n_ent = (int64_t) T * Kp;
@@ -13260,7 +13313,20 @@ index 2318ee27c..adcf26212 100644
 +                }
 +                uint8_t* dst = h_main_stream_pin[b];
 +                if (L.hblobs) {
-+                    std::memcpy(dst, L.hblobs + (size_t) e0 * L.stride, bytes);
++#if defined(STRATA_Q36_CPU_POOL)
++                    if (pool && cnt > 1) {   // ~85 MiB per chunk: spread the pageable -> pinned copy over the pool
++                        struct CopyCtx { const uint8_t* src; uint8_t* dst; size_t stride; };
++                        CopyCtx cctx{L.hblobs + (size_t) e0 * L.stride, dst, L.stride};
++                        pool->run_range(cnt, [](void* vp, int idx) {
++                            auto* cc = static_cast<CopyCtx*>(vp);
++                            std::memcpy(cc->dst + (size_t) idx * cc->stride, cc->src + (size_t) idx * cc->stride,
++                                        cc->stride);
++                        }, &cctx);
++                    } else
++#endif
++                    {
++                        std::memcpy(dst, L.hblobs + (size_t) e0 * L.stride, bytes);
++                    }
 +                } else {
 +#if defined(STRATA_Q36_CPU_POOL)
 +                    if (pool && cnt > 1) {
@@ -13400,7 +13466,7 @@ index 2318ee27c..adcf26212 100644
                  }
          }
      }
-@@ -1796,14 +2992,14 @@ struct Engine {
+@@ -1796,14 +3013,14 @@ struct Engine {
          xq_ready = false;
          prep(h, (int) m->g.n_embd, T, xq);
      }
@@ -13419,7 +13485,7 @@ index 2318ee27c..adcf26212 100644
                  }
                  CK(cudaMemcpyAsync(vx_, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
                  k_add_rms<<<T, kThreads, 0, st>>>(vx_, y, L.post_norm, vh_, N, m->eps);
-@@ -1823,9 +3019,10 @@ struct Engine {
+@@ -1823,9 +3040,10 @@ struct Engine {
      bool shared_gu(const Layer& L, int T) {
          const int FS = (int) m->g.n_ff_shexp;
          const Mat &a = L.sh_gate, &b = L.sh_up;
@@ -13432,7 +13498,7 @@ index 2318ee27c..adcf26212 100644
              return false;
          const int nb = a.n_in / 32;
          const dim3 grid((unsigned) (FS / 32));
-@@ -1846,7 +3043,7 @@ struct Engine {
+@@ -1846,7 +3064,7 @@ struct Engine {
          switch (T) { Q36_SH(1) Q36_SH(2) Q36_SH(3) Q36_SH(4) }
  #undef Q36_SH
          if (verify_k) {
@@ -13441,7 +13507,7 @@ index 2318ee27c..adcf26212 100644
              if (!vq) CK(cudaMalloc(&vq, K::native_q8_1_bytes(m->g.n_embd, 1) * 8));
              float* vg = vbuf;
              float* vu = vbuf + (size_t) 8 * FS;
-@@ -1921,19 +3118,32 @@ struct Engine {
+@@ -1921,19 +3139,32 @@ struct Engine {
          const int Kp = (int) m->top_k;
          grouped_by_route = false;
          if (!fast_k || T > 8 || m->g.n_expert != 256 || Kp != 8) return false;
@@ -13483,7 +13549,7 @@ index 2318ee27c..adcf26212 100644
              verify_cmp("route ids", (const float*) ids, (const float*) vid, (size_t) T * Kp, " T " + std::to_string(T));
              verify_cmp("route weights", ewts, vw, (size_t) T * Kp, " T " + std::to_string(T));
              group_verify(L, slot_of, T);
-@@ -1967,8 +3177,8 @@ struct Engine {
+@@ -1967,8 +3198,8 @@ struct Engine {
          const bool small = fast_k && T <= 8 && N <= 2048 && N % 256 == 0 && Kp <= 15;
          if (small && verify_k) {
              if (!vx_) {
@@ -13494,7 +13560,7 @@ index 2318ee27c..adcf26212 100644
              }
              CK(cudaMemcpyAsync(vx_, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
              k_moe_out<<<T, kThreads, 0, st>>>(vx_, eparts, prow, ewts, Kp, shared, sgate, sgs, wn, vh_, N, m->eps);
-@@ -1988,6 +3198,12 @@ struct Engine {
+@@ -1988,6 +3219,12 @@ struct Engine {
          xq_ready = false;
          k_moe_out<<<T, kThreads, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate, sgs, wn, hout, N, m->eps);
      }
@@ -13507,7 +13573,7 @@ index 2318ee27c..adcf26212 100644
      /// y [T][n_out] = W x from x's q8_1 image, 8 columns per launch.
      void mmq(const Mat& w, const void* q, float* out, int T) {
          if (q8_small(w, q, out, T)) return;
-@@ -1999,14 +3215,13 @@ struct Engine {
+@@ -1999,14 +3236,13 @@ struct Engine {
          }
      }
  
@@ -13528,7 +13594,7 @@ index 2318ee27c..adcf26212 100644
          const int C = (int) g.ssm_conv_channels;
          const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
          if (!L.attn) {
-@@ -2015,8 +3230,8 @@ struct Engine {
+@@ -2015,8 +3251,8 @@ struct Engine {
              float* al_b = verify ? v_alpha[li] : alpha;
              float* be_b = verify ? v_beta[li] : beta;
              prep_in(T);
@@ -13539,7 +13605,7 @@ index 2318ee27c..adcf26212 100644
              if (T <= kGemmT) {
                  k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N,
                                                                        HV);
-@@ -2032,12 +3247,6 @@ struct Engine {
+@@ -2032,12 +3268,6 @@ struct Engine {
                                                                       gdn_y, HK, HV, 1, !verify, d_S_tab + li * n_sess,
                                                                       d_gslot, d_grow0, d_gcnt);
              } else {
@@ -13552,7 +13618,7 @@ index 2318ee27c..adcf26212 100644
                  const int tiles = (fast_k && T > kGemmT && !verify) ? (T + kConvTile - 1) / kConvTile : 1;
                  k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
                  if (T > kGemmT && !verify) {   // a prompt chunk: the column-split delta rule, then the norm
-@@ -2052,9 +3261,9 @@ struct Engine {
+@@ -2052,9 +3282,9 @@ struct Engine {
              mm(L.ssm_out, gdn_y, y, T);
          } else {
              prep_in(T);
@@ -13565,7 +13631,7 @@ index 2318ee27c..adcf26212 100644
              RowSel rs;
              if (rows_mode) {
                  rs.cell = d_rcell;
-@@ -2063,19 +3272,32 @@ struct Engine {
+@@ -2063,19 +3293,32 @@ struct Engine {
                  rs.kc = d_kc_tab + li * n_sess;
                  rs.vc = d_vc_tab + li * n_sess;
              }
@@ -13605,7 +13671,7 @@ index 2318ee27c..adcf26212 100644
                  k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
                  for (int t0 = 0; t0 < T; t0 += tq) {
                      const int nt = std::min(tq, T - t0);
-@@ -2108,55 +3330,112 @@ struct Engine {
+@@ -2108,55 +3351,112 @@ struct Engine {
                  }
                  k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
              } else {
@@ -13742,7 +13808,7 @@ index 2318ee27c..adcf26212 100644
                  k_route_scan<<<1, 32, 0, st>>>(rcnt, ne, rbounds, rcur, rmax);
                  k_route_scatter<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, Kp, rcur, ent_dst, ent_tok, rinv);
                  CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
-@@ -2170,8 +3449,6 @@ struct Engine {
+@@ -2170,8 +3470,6 @@ struct Engine {
              }
              const uint8_t* wbase = lhy(li) ? stream_take((int) li) : L.blobs;
              if (fz) {
@@ -13751,7 +13817,7 @@ index 2318ee27c..adcf26212 100644
                  FQ::quantize_act_native(h, T, N, f_xq, st);
                  PF::group(ids, n_ent, Kp, ne, f_scr, f_slot, f_src, st);
                  const FQ::NativeGeom ng{L.L.gu_type, L.L.d_type, L.L.gu_row, L.L.d_row, L.L.up_off, L.L.down_off};
-@@ -2184,8 +3461,6 @@ struct Engine {
+@@ -2184,8 +3482,6 @@ struct Engine {
                  }
                  prow = f_slot;
              } else if (i8l) {
@@ -13760,7 +13826,7 @@ index 2318ee27c..adcf26212 100644
                  group_entries(L, nullptr, T, wbase);
                  if (K::q36_i8_chunk_takes(n_ent, ne, i8_few)) {
                      K::native_expert_i8_quantize(h, T, N, i8x, st);
-@@ -2211,31 +3486,148 @@ struct Engine {
+@@ -2211,31 +3507,148 @@ struct Engine {
                  prow = rinv;
              }
              if (lhy(li)) stream_done();
@@ -13929,7 +13995,7 @@ index 2318ee27c..adcf26212 100644
      }
  
      /// The main model over T rows (device `tok`, positions p0 .. p0 + T - 1, also at *pos0): hmain gets every row's
-@@ -2247,18 +3639,42 @@ struct Engine {
+@@ -2247,18 +3660,42 @@ struct Engine {
          if (main_hybrid && T > hybrid_t && use_pf) {
              std::vector<int> seq;
              for (size_t l = 0; l < m->layers.size(); ++l)
@@ -13978,7 +14044,7 @@ index 2318ee27c..adcf26212 100644
      }
      /// logits [n][V] = W_out hn rows, and each row's greedy pick.
      void head_rows(const float* hn, int n, float* lg, int32_t* pk) {
-@@ -2300,8 +3716,8 @@ struct Engine {
+@@ -2300,8 +3737,8 @@ struct Engine {
      void forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode) {
          const auto& g = m->g;
          const int N = (int) g.n_embd;
@@ -13989,15 +14055,13 @@ index 2318ee27c..adcf26212 100644
          if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
          k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);              // [e | ...]
          k_rms_ld<<<T, kThreads, 0, st>>>(seeds, N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);      // [... | h]
-@@ -2389,64 +3805,239 @@ struct Engine {
+@@ -2389,64 +3826,239 @@ struct Engine {
          const auto& g = m->g;
          const int N = (int) g.n_embd, Kp = (int) m->top_k;
          const int64_t n_ent = (int64_t) T * Kp;
 -        CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
 -        CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
 -        CK(cudaEventRecord(ev_route, st));
--        group_entries(L, hy[li].slot_of_d, T);
--        if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
 +        if (T == 1 && m_host_pkt && h_host_pkt) {
 +            k_pack_host_in<<<1, 256, 0, st>>>(h, ids, ewts, N, Kp, (int) host_pkt_ids_off,
 +                                              (int) host_pkt_ewts_off, m_host_pkt);
@@ -14021,8 +14085,8 @@ index 2318ee27c..adcf26212 100644
 +            if (!xq_post && (!is_fp_mat(L.sh_gate) || !is_fp_mat(L.sh_up))) quant(h, N, T, xq);
 +            return;
 +        }
-+        group_entries(L, hy[li].slot_of_d, T);
-+        if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
+         group_entries(L, hy[li].slot_of_d, T);
+         if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
          K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                   std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
      }
@@ -14262,7 +14326,7 @@ index 2318ee27c..adcf26212 100644
          hy_cpu_ms += ms_since(t0);
          CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
          CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
-@@ -2457,58 +4048,84 @@ struct Engine {
+@@ -2457,58 +4069,84 @@ struct Engine {
  #endif
      }
  
@@ -14390,7 +14454,7 @@ index 2318ee27c..adcf26212 100644
          CK(cudaDeviceSynchronize());
          CK(cudaFree(att_s));
          CK(cudaFree(att_p16));
-@@ -2518,28 +4135,53 @@ struct Engine {
+@@ -2518,28 +4156,53 @@ struct Engine {
          CK(cudaDeviceSynchronize());
      }
      void reset_graphs() {
@@ -14453,7 +14517,7 @@ index 2318ee27c..adcf26212 100644
      }
  
      // ---- pictures (--vision).  A request with pictures hands the engine its rows (the encoder's, in prompt order), the
-@@ -2787,7 +4429,7 @@ struct Engine {
+@@ -2787,7 +4450,7 @@ struct Engine {
          rows_G = T;
          rows_deferred = true;
          run_graph_key(3000 + T, [&] {
@@ -14462,7 +14526,7 @@ index 2318ee27c..adcf26212 100644
              k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);                 // [e | ...]
              k_rms_ld<<<T, kThreads, 0, st>>>(mtp_seed(), N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);   // [... | h]
              mm(m->eh_proj, mtp_cat, x, T);
-@@ -2819,7 +4461,8 @@ struct Engine {
+@@ -2819,7 +4482,8 @@ struct Engine {
          const Sess& a = sess[(size_t) src];
          Sess& b = sess[(size_t) dst];
          const size_t C = (size_t) g.ssm_conv_channels;
@@ -14472,7 +14536,7 @@ index 2318ee27c..adcf26212 100644
          for (size_t l = 0; l < a.conv.size(); ++l) {
              if (a.conv[l]) {
                  CK(cudaMemcpyAsync(b.conv[l], a.conv[l], C * (g.ssm_d_conv - 1) * 4, cudaMemcpyDeviceToDevice, st));
-@@ -2827,10 +4470,10 @@ struct Engine {
+@@ -2827,10 +4491,10 @@ struct Engine {
                                     cudaMemcpyDeviceToDevice, st));
              }
              if (a.kc[l] && a.pos > 0) {
@@ -14487,7 +14551,7 @@ index 2318ee27c..adcf26212 100644
              }
          }
          CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
-@@ -3106,6 +4749,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
+@@ -3106,6 +4770,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
              return false;
          }
      }
@@ -14496,7 +14560,7 @@ index 2318ee27c..adcf26212 100644
      size_t off = 0;
      const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
      auto alloc_vram = [&](void** p, size_t bytes, const char* what) -> bool {
-@@ -3168,11 +4813,14 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
+@@ -3168,11 +4834,14 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
      CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
      CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4, cudaHostAllocDefault));
      CK(cudaHostAlloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault));
@@ -14512,7 +14576,7 @@ index 2318ee27c..adcf26212 100644
      CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
      if (staging) {
          CK(cudaStreamCreateWithFlags(&E.cst, cudaStreamNonBlocking));
-@@ -3185,7 +4833,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
+@@ -3185,7 +4854,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
              CK(cudaEventRecord(E.ev_used[b], E.st));
          }
      }
@@ -14522,7 +14586,7 @@ index 2318ee27c..adcf26212 100644
      CK(cudaDeviceSynchronize());
      if (mtp_only)
          std::fprintf(stderr, "strata-q36: every main layer's routed experts in VRAM (%.2f GiB); the MTP block's: %d of "
-@@ -3201,6 +4851,487 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
+@@ -3201,6 +4872,491 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
  #endif
  }
  
@@ -14777,9 +14841,13 @@ index 2318ee27c..adcf26212 100644
 +        use_direct_mmap = std::atoi(hm) != 0;
 +    } else {
 +        const size_t avail = linux_mem_avail_bytes();
-+        // Auto-engage zero-copy direct-mmap GGUF when anonymous host experts would leave < 20 GiB RAM headroom
-+        // for OS page cache + model buffers (prevents 8 GiB swap thrashing on 64 GB RAM machines).
-+        if (avail > 0 && host + (20ull << 30) > avail) {
++        // Auto-engage zero-copy direct-mmap GGUF when anonymous host experts would leave < 12 GiB RAM headroom
++        // for OS page cache + model buffers (prevents swap thrashing on 64 GB RAM machines). The arena itself costs
++        // only ~1 GiB beyond `host` (measured: 64 GB RAM + 32 GB V100, host 43 GiB, MemAvailable 58.5 -> 14.9 GiB
++        // at the low point), and direct-mmap is far slower there (417-token prefill ~110 s vs 8.5 s with the arena's
++        // streaming prefill, decode RTF ~1.5 vs 0.52), so 12 GiB keeps 32 GB-VRAM cards on the arena while a 24 GB
++        // card (~51 GiB of host experts) still falls back to direct-mmap. STRATA_HOST_MMAP=0/1 overrides.
++        if (avail > 0 && host + (12ull << 30) > avail) {
 +            use_direct_mmap = true;
 +            std::fprintf(stderr,
 +                         "strata-q36: auto-enabling direct-mmap host experts (need %.2f GiB, MemAvailable %.2f GiB)\n",
@@ -15010,7 +15078,7 @@ index 2318ee27c..adcf26212 100644
  // ------------------------------------------------------------------------------------------------ sampling
  using strata::qwen35::Sampling;
  
-@@ -3962,7 +6093,19 @@ int strata::qwen35::run(int argc, char** argv) {
+@@ -3962,7 +6118,19 @@ int strata::qwen35::run(int argc, char** argv) {
          else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
          else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
          else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
@@ -15031,7 +15099,7 @@ index 2318ee27c..adcf26212 100644
              // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
              // (with its value), not fatal
              const bool val = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
-@@ -4186,3 +6329,1329 @@ int strata::qwen35::run(int argc, char** argv) {
+@@ -4186,3 +6354,1329 @@ int strata::qwen35::run(int argc, char** argv) {
                   gen.size() / (ms_since(t1) / 1000.0));
      return 0;
  }

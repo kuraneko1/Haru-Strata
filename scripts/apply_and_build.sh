@@ -38,6 +38,10 @@ else
     git -C "${STRATA_DIR}" apply --whitespace=nowarn "${PATCH_FILE}"
 fi
 
+nvcc_release() {
+    "$1" --version 2>/dev/null | grep -oE 'release [0-9]+\.[0-9]+' | awk '{print $2}' || true
+}
+
 # Resolve nvcc respecting CUDACXX -> CUDA_HOME/CUDA_PATH -> PATH -> /usr/local/cuda/bin/nvcc
 if [[ -z "${CUDACXX:-}" ]]; then
     if [[ -n "${CUDA_HOME:-}" && -x "${CUDA_HOME}/bin/nvcc" ]]; then
@@ -45,7 +49,20 @@ if [[ -z "${CUDACXX:-}" ]]; then
     elif [[ -n "${CUDA_PATH:-}" && -x "${CUDA_PATH}/bin/nvcc" ]]; then
         export CUDACXX="${CUDA_PATH}/bin/nvcc"
     elif command -v nvcc >/dev/null 2>&1; then
-        export CUDACXX="$(command -v nvcc)"
+        CUDACXX="$(command -v nvcc)"
+        # A distro nvcc on PATH (e.g. Ubuntu's /usr/bin/nvcc 12.0) can shadow a newer /usr/local/cuda toolkit, and
+        # CUDA 12.0 fails on upstream Strata's iq_kernels.cu ("incomplete type is not allowed"): take the newer one.
+        if [[ -x /usr/local/cuda/bin/nvcc && "$(readlink -f "${CUDACXX}")" != "$(readlink -f /usr/local/cuda/bin/nvcc)" ]]; then
+            V_PATH="$(nvcc_release "${CUDACXX}")"
+            V_LOCAL="$(nvcc_release /usr/local/cuda/bin/nvcc)"
+            if [[ -n "${V_LOCAL}" && "${V_PATH}" != "${V_LOCAL}" &&
+                  "$(printf '%s\n%s\n' "${V_PATH:-0}" "${V_LOCAL}" | sort -V | tail -n1)" == "${V_LOCAL}" ]]; then
+                echo "NOTE: ${CUDACXX} (CUDA ${V_PATH:-unknown}) is older than /usr/local/cuda (CUDA ${V_LOCAL});" \
+                     "using /usr/local/cuda/bin/nvcc. Set CUDACXX to override." >&2
+                CUDACXX=/usr/local/cuda/bin/nvcc
+            fi
+        fi
+        export CUDACXX
     elif [[ -x /usr/local/cuda/bin/nvcc ]]; then
         export CUDACXX=/usr/local/cuda/bin/nvcc
     fi
